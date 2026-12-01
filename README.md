@@ -19,7 +19,7 @@ Tuya Smart Lock uses the Cloud API ticket-based flow to send lock/unlock command
 
 | Entity | Type | What it does |
 |--------|------|--------------|
-| Lock | `lock` | Lock and unlock your door via Tuya Cloud API |
+| Lock | `lock` | Lock and unlock your door via Tuya Cloud API, with real-time state when the Tuya Message Service is enabled |
 
 The lock entity is linked to your existing Tuya device in Home Assistant. It appears alongside the `binary_sensor` from the official Tuya integration, all grouped under the same device.
 
@@ -66,6 +66,20 @@ Both services are free for personal use. They may require periodic renewal (ever
 
 1. Go back to [iot.tuya.com](https://iot.tuya.com) > **Cloud** > your project > **Overview**
 2. Copy your **Access ID** and **Access Secret** — you'll need them during setup
+
+### 6. Enable the Message Service (optional, for real-time state)
+
+Without it, the lock state is only read after commands sent from Home Assistant. With it, Tuya pushes what the lock reports the moment it happens, including unlocks by fingerprint, card, code, key or app.
+
+1. In your project on [iot.tuya.com](https://iot.tuya.com), open the **Message Service** tab
+2. Enable the message service and wait until it shows as enabled
+3. Leave the message encryption on its default (AES-ECB)
+
+Nothing has to be configured in Home Assistant: the integration connects to the Message Service with the same Access ID and Secret, and keeps retrying in the background if it is not enabled (lock control works either way).
+
+Good to know:
+- Tuya counts forwarded messages against your project's Message Service quota. Every device linked to the project sends messages, not only locks, so a project that also holds chatty devices (power-monitoring plugs, sensors) uses more of it.
+- Tuya delivers a project's messages to a single consumer. If another program already reads this project's messages (another Home Assistant instance, a Node-RED flow, a script using Tuya's Pulsar SDK), they will split the messages between them: give this integration its own cloud project instead.
 
 ## Installation
 
@@ -122,7 +136,8 @@ If your lock device uses the Tuya ticket-based unlock flow, it should work. If i
 
 - **Cloud-only**: Tuya locks do not support local control. Commands go through the Tuya Cloud API. If your internet is down, you can still use the physical keypad/badge/fingerprint on the device itself.
 - **API trial renewal**: IoT Core and Smart Lock Open Service are free but require renewal approximately every 6 months on iot.tuya.com.
-- **Optimistic state**: Command results are shown immediately. After a command, the integration reads the real cloud state once the device's auto-lock window has elapsed. There is no periodic polling or real-time push, so unlocks performed outside Home Assistant (card, code, fingerprint, app) are not detected.
+- **Real-time state needs the Message Service**: with the Tuya Message Service enabled (Prerequisites step 6), the state follows what the lock reports: `lock_motor_state` is applied as soon as it arrives, and an unlock record (fingerprint, card, code, key, app, Bluetooth...) shows the lock unlocked, then the state is read again once the auto-lock window has passed. Without it, there is no polling: the state is only read after commands sent from Home Assistant, so unlocks performed outside Home Assistant are not detected.
+- **Optimistic state**: Command results are shown immediately. After a command, the integration reads the real cloud state once the device's auto-lock window has elapsed.
 - **How the state is read**: the lock's own `lock_motor_state` is trusted when the device reported it after the last command sent from Home Assistant. Some Wi-Fi access-control locks never refresh that datapoint; for them, when `automatic_lock` is enabled, the lock is reported as locked once the auto-lock window has passed. If the cloud cannot be read after a few retries, the state becomes `unknown` instead of keeping a stale value.
 - **Bluetooth locks behind a gateway**: commands travel cloud → gateway → Bluetooth, and the lock may need to wake up first, so the door can open several seconds (sometimes 20 s or more) after Home Assistant shows it unlocked. The Tuya app can be faster because it talks to the lock directly over your phone's Bluetooth when you are nearby.
 - **Doorbell / visitor-request locks**: some Wi-Fi video and photo locks (often `jtmspro` / `photolock`) only accept a remote unlock while a visitor request (doorbell press or live video) is active. Outside that window, the cloud ignores unlock commands. The integration cannot open that window.
@@ -138,6 +153,9 @@ If your lock device uses the Tuya ticket-based unlock flow, it should work. If i
 | `not support this device` on unlock | The integration automatically retries with Tuya's password-free open-door endpoint. If both are refused, your lock model does not accept cloud remote unlocking. Please open an issue with the debug log, category and model. |
 | Unlock command succeeds but door doesn't open | Enable Remote Unlock in the Tuya / Smart Life app settings for your device. |
 | `invalid_auth` during setup | Double-check your Access ID and Access Secret. Make sure you're using the credentials from the correct project. |
+| Log: `Tuya Message Service refused the connection (HTTP 401)` | The Message Service is not enabled for this cloud project, or the project's data center does not match the API Region. Lock control still works; only real-time updates are off. See Prerequisites step 6. |
+| Log: `Could not decrypt a Tuya Message Service message` | Set the message encryption of the project's Message Service back to its default (AES-ECB). If it already is, please open an issue with a debug log. |
+| State does not change when the door is opened by hand, card or code | Enable the Message Service (Prerequisites step 6). With debug logging for `custom_components.tuya_smart_lock`, each report the lock pushes is logged as `Report from <device id>: {...}`; please include those lines when opening an issue. |
 
 ## Support
 

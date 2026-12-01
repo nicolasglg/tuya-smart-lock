@@ -19,6 +19,40 @@ API_REGIONS = {
     "sg": "openapi-sg.iotbing.com",
 }
 
+# Tuya Message Service (Pulsar) hosts, one per data center, for real-time device reports.
+PUSH_HOSTS = {
+    "eu": "mqe.tuyaeu.com",
+    "eu_west": "mqe-weaz.tuyaeu.com",
+    "us": "mqe.tuyaus.com",
+    "us_east": "mqe-ueaz.tuyaus.com",
+    "cn": "mqe.tuyacn.com",
+    "in": "mqe.tuyain.com",
+    "sg": "mqe-sg.iotbing.com",
+}
+
+# Datapoints a lock reports when it has just been opened, one per unlock method
+# (Tuya standard lock instruction set); the value identifies the user or method.
+# Settings such as unlock_switch or visitor requests (unlock_request) are not listed.
+UNLOCK_RECORD_CODES = frozenset({
+    "unlock_fingerprint",
+    "unlock_password",
+    "unlock_temporary",
+    "unlock_dynamic",
+    "unlock_offline_pd",
+    "unlock_card",
+    "unlock_face",
+    "unlock_key",
+    "unlock_eye",
+    "unlock_hand",
+    "unlock_finger_vein",
+    "unlock_double",
+    "unlock_app",
+    "unlock_ble",
+    "unlock_phone_remote",
+    "unlock_voice_remote",
+    "open_inside",
+})
+
 # Tuya device categories that are locks / access control
 LOCK_CATEGORIES = {
     "mk",        # Access control

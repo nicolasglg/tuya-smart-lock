@@ -11,7 +11,7 @@ from homeassistant.core import HomeAssistant
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 from homeassistant.helpers.event import async_call_later
 
-from .const import CONF_DEVICE_ID, CONF_DEVICE_NAME, DOMAIN
+from .const import CONF_DEVICE_ID, CONF_DEVICE_NAME, DOMAIN, UNLOCK_RECORD_CODES
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -41,7 +41,7 @@ async def async_setup_entry(
         auto_lock_time = DEFAULT_AUTO_LOCK_DELAY
 
     async_add_entities(
-        [TuyaSmartLock(api, device_id, device_name, auto_lock_time)],
+        [TuyaSmartLock(api, device_id, device_name, auto_lock_time, data.get("push"))],
         True,
     )
 
@@ -53,8 +53,9 @@ class TuyaSmartLock(LockEntity):
     _attr_name = None
     _attr_should_poll = False
 
-    def __init__(self, api, device_id: str, device_name: str, auto_lock_time: int) -> None:
+    def __init__(self, api, device_id: str, device_name: str, auto_lock_time: int, push=None) -> None:
         self._api = api
+        self._push = push
         self._device_id = device_id
         self._auto_lock_time = auto_lock_time
         self._attr_unique_id = f"tuya_smart_lock_{device_id}"
@@ -65,6 +66,7 @@ class TuyaSmartLock(LockEntity):
         self._device_name = device_name
         self._cancel_verify = None
         self._follow_up_reads = 0
+        self._auto_lock_enabled = False
 
     @property
     def device_info(self):
@@ -76,8 +78,10 @@ class TuyaSmartLock(LockEntity):
         }
 
     async def async_added_to_hass(self) -> None:
-        """Retry the initial read later if it failed while Home Assistant started."""
+        """Follow real-time reports; retry the initial read if it failed at startup."""
         await super().async_added_to_hass()
+        if self._push is not None:
+            self.async_on_remove(self._push.add_listener(self._device_id, self._handle_push_report))
         if not self._attr_available:
             self._follow_up_reads = 0
             self._schedule_verification(STATE_RETRY_DELAY)
@@ -94,6 +98,7 @@ class TuyaSmartLock(LockEntity):
 
         self._attr_is_locked = not reading.unlocked
         self._attr_available = True
+        self._auto_lock_enabled = reading.auto_lock
         return reading
 
     async def _async_get_real_state(self):
@@ -150,6 +155,52 @@ class TuyaSmartLock(LockEntity):
             # of assuming that the physical lock completed the operation.
             self._follow_up_reads = 0
             self._schedule_verification(self._auto_lock_time + 1)
+
+    def _handle_push_report(self, report) -> None:
+        """Apply datapoints the lock just reported through the Tuya Message Service.
+
+        ``lock_motor_state`` is the lock's own state and is applied as is. An
+        unlock record (fingerprint, card, code, app...) means the door was just
+        opened, so it is handled like an unlock sent from Home Assistant: the
+        real state is read again once the auto-lock window has passed.
+        """
+        values = report.values
+        if isinstance(values.get("automatic_lock"), bool):
+            self._auto_lock_enabled = values["automatic_lock"]
+        auto_lock_time = values.get("auto_lock_time")
+        if isinstance(auto_lock_time, int) and not isinstance(auto_lock_time, bool) and auto_lock_time > 0:
+            self._auto_lock_time = auto_lock_time
+
+        motor = values.get("lock_motor_state")
+        if isinstance(motor, bool):
+            unlocked = motor
+            verify = motor and self._auto_lock_enabled
+        elif any(
+            code in UNLOCK_RECORD_CODES and value is not None and value is not False
+            for code, value in values.items()
+        ):
+            unlocked = True
+            verify = True
+        else:
+            return
+
+        _LOGGER.debug(
+            "%s reported %s: %s",
+            self._device_id,
+            "unlocked" if unlocked else "locked",
+            ", ".join(sorted(values)),
+        )
+        self._attr_available = True
+        self._attr_is_locked = not unlocked
+        if not unlocked:
+            # The lock itself reported it is locked: nothing left to verify.
+            self._cancel_pending_verification()
+        elif verify:
+            # Re-locking may not be reported, so read the state once the
+            # auto-lock window has passed, as after an unlock from Home Assistant.
+            self._follow_up_reads = 0
+            self._schedule_verification(self._auto_lock_time + 1)
+        self.async_write_ha_state()
 
     def _schedule_verification(self, delay: int) -> None:
         """Replace any pending verification with one delayed cloud refresh."""
