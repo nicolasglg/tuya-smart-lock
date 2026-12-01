@@ -40,6 +40,9 @@ def _install_home_assistant_stubs() -> None:
         async def async_added_to_hass(self):
             self.base_added_called = True
 
+        def async_on_remove(self, func):
+            self.on_remove = getattr(self, "on_remove", []) + [func]
+
     def async_call_later(hass, delay, callback):
         scheduled = {"delay": delay, "callback": callback, "cancelled": False}
         hass.scheduled.append(scheduled)
@@ -105,6 +108,25 @@ class FakeApi:
 class FakeHass:
     def __init__(self):
         self.scheduled = []
+
+
+class FakePush:
+    """Records the listeners an entity registers with the Message Service client."""
+
+    def __init__(self):
+        self.listeners = {}
+
+    def add_listener(self, device_id, listener):
+        self.listeners.setdefault(device_id, []).append(listener)
+
+        def remove():
+            self.listeners[device_id].remove(listener)
+
+        return remove
+
+    def report(self, device_id, **values):
+        for listener in list(self.listeners.get(device_id, [])):
+            listener(types.SimpleNamespace(device_id=device_id, values=values, times={}))
 
 
 class TuyaSmartLockVerificationTests(unittest.IsolatedAsyncioTestCase):
@@ -285,6 +307,122 @@ class TuyaSmartLockVerificationTests(unittest.IsolatedAsyncioTestCase):
         await entity.async_update()
         await entity.async_added_to_hass()
         self.assertEqual(entity.hass.scheduled, [])
+
+
+class TuyaSmartLockPushTests(unittest.IsolatedAsyncioTestCase):
+    async def make_lock(self, state=None):
+        if state is None:
+            state = LockReading(unlocked=False, auto_lock=True)
+        push = FakePush()
+        entity = lock_module.TuyaSmartLock(FakeApi(state), "device", "Portillon", 3, push)
+        entity.hass = FakeHass()
+        await entity.async_update()
+        await entity.async_added_to_hass()
+        entity.state_writes = 0
+        return entity, push
+
+    async def test_entity_listens_to_its_device_and_stops_on_removal(self):
+        entity, push = await self.make_lock()
+        self.assertEqual(len(push.listeners["device"]), 1)
+        for remove in entity.on_remove:
+            remove()
+        self.assertEqual(push.listeners["device"], [])
+
+    async def test_setup_passes_push_client_to_entity(self):
+        push = FakePush()
+        hass = types.SimpleNamespace(
+            data={lock_module.DOMAIN: {"entry": {
+                "api": FakeApi(False),
+                "push": push,
+                "entry_data": {lock_module.CONF_DEVICE_ID: "device", lock_module.CONF_DEVICE_NAME: "Gate"},
+            }}}
+        )
+        added = []
+        await lock_module.async_setup_entry(
+            hass, types.SimpleNamespace(entry_id="entry"), lambda entities, update=False: added.extend(entities)
+        )
+        self.assertIs(added[0]._push, push)
+
+    async def test_physical_unlock_record_shows_unlocked_then_verifies(self):
+        entity, push = await self.make_lock()
+        self.assertTrue(entity._attr_is_locked)
+
+        push.report("device", unlock_fingerprint=1)
+
+        self.assertFalse(entity._attr_is_locked)
+        self.assertEqual(entity.state_writes, 1)
+        self.assertEqual(entity.hass.scheduled[-1]["delay"], 4)
+        self.assertEqual(entity.hass.scheduled[-1]["callback"], entity._async_verify_after_auto_lock)
+
+        # Auto-lock: the verification read reports the lock locked again.
+        await entity._async_verify_after_auto_lock(None)
+        self.assertTrue(entity._attr_is_locked)
+
+    async def test_reported_motor_state_is_applied(self):
+        entity, push = await self.make_lock()
+
+        push.report("device", lock_motor_state=True)
+        self.assertFalse(entity._attr_is_locked)
+        pending = entity.hass.scheduled[-1]
+        self.assertFalse(pending["cancelled"])
+
+        push.report("device", lock_motor_state=False)
+        self.assertTrue(entity._attr_is_locked)
+        self.assertTrue(pending["cancelled"])
+        self.assertEqual(entity.state_writes, 2)
+
+    async def test_reported_unlock_without_auto_lock_is_not_reread(self):
+        entity, push = await self.make_lock(LockReading(unlocked=False, auto_lock=False))
+        push.report("device", lock_motor_state=True)
+        self.assertFalse(entity._attr_is_locked)
+        self.assertEqual(entity.hass.scheduled, [])
+
+    async def test_reported_lock_ends_pending_command_verification(self):
+        entity, push = await self.make_lock()
+        await entity.async_lock()
+        self.assertFalse(entity._attr_available)
+        pending = entity.hass.scheduled[-1]
+
+        push.report("device", lock_motor_state=False)
+
+        self.assertTrue(entity._attr_available)
+        self.assertTrue(entity._attr_is_locked)
+        self.assertTrue(pending["cancelled"])
+
+    async def test_late_unlock_report_restarts_auto_lock_window(self):
+        # Bluetooth lock behind a gateway: the door opens seconds after the command.
+        entity, push = await self.make_lock()
+        await entity.async_unlock()
+        first = entity.hass.scheduled[-1]
+
+        push.report("device", unlock_ble=5)
+
+        self.assertTrue(first["cancelled"])
+        self.assertFalse(entity.hass.scheduled[-1]["cancelled"])
+        self.assertFalse(entity._attr_is_locked)
+
+    async def test_auto_lock_settings_from_reports_are_used(self):
+        entity, push = await self.make_lock(LockReading(unlocked=False, auto_lock=False))
+        push.report("device", automatic_lock=True, auto_lock_time=10)
+        self.assertEqual(entity.state_writes, 0)
+
+        push.report("device", lock_motor_state=True)
+        self.assertEqual(entity.hass.scheduled[-1]["delay"], 11)
+
+    async def test_unrelated_reports_do_not_change_state(self):
+        entity, push = await self.make_lock()
+        push.report("device", battery_state="high", unlock_request=30, closed_opened="open")
+        push.report("device", lock_motor_state="unknown", open_inside=False)
+        self.assertTrue(entity._attr_is_locked)
+        self.assertEqual(entity.state_writes, 0)
+        self.assertEqual(entity.hass.scheduled, [])
+
+    async def test_entity_without_push_client_still_works(self):
+        entity = lock_module.TuyaSmartLock(FakeApi(False), "device", "Portillon", 3)
+        entity.hass = FakeHass()
+        await entity.async_update()
+        await entity.async_added_to_hass()
+        self.assertFalse(hasattr(entity, "on_remove"))
 
 
 class StatusApi(tuya_api_module.TuyaCloudApi):
